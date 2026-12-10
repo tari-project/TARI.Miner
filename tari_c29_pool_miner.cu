@@ -37,6 +37,7 @@ static const socket_t INVALID_SOCK = INVALID_SOCKET;
 #else
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netdb.h>
 #include <unistd.h>
 #include <errno.h>
@@ -172,6 +173,24 @@ static bool split_host_port(const std::string &pool, std::string &host, std::str
     return true;
 }
 
+static void configure_socket_timeouts(socket_t sock) {
+    constexpr int SEND_TIMEOUT_SEC = 30;
+    constexpr int RECV_TIMEOUT_SEC = 600;
+#if defined(_WIN32)
+    DWORD snd_ms = (DWORD)(SEND_TIMEOUT_SEC * 1000);
+    DWORD rcv_ms = (DWORD)(RECV_TIMEOUT_SEC * 1000);
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&snd_ms, sizeof(snd_ms));
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rcv_ms, sizeof(rcv_ms));
+#else
+    timeval snd_tv{SEND_TIMEOUT_SEC, 0};
+    timeval rcv_tv{RECV_TIMEOUT_SEC, 0};
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+#endif
+    int keepalive = 1;
+    setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, (const char *)&keepalive, sizeof(keepalive));
+}
+
 static socket_t connect_tcp(const std::string &host, const std::string &port) {
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -182,6 +201,7 @@ static socket_t connect_tcp(const std::string &host, const std::string &port) {
     for (addrinfo *rp = res; rp; rp = rp->ai_next) {
         sock = (socket_t)socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (sock == INVALID_SOCK) continue;
+        configure_socket_timeouts(sock);
         if (connect(sock, rp->ai_addr, (int)rp->ai_addrlen) == 0) break;
         close_socket(sock);
         sock = INVALID_SOCK;
@@ -195,7 +215,13 @@ static bool send_all(socket_t sock, const std::string &s) {
     size_t left = s.size();
     while (left) {
         int n = send(sock, p, (int)left, 0);
-        if (n <= 0) return false;
+        if (n < 0) {
+#if !defined(_WIN32)
+            if (errno == EINTR) continue;
+#endif
+            return false;
+        }
+        if (n == 0) return false;
         p += n;
         left -= (size_t)n;
     }
@@ -455,7 +481,10 @@ public:
 private:
     bool send_line(const std::string &line) {
         return socket_.with_socket([&](socket_t socket) {
-            return send_all(socket, line);
+            if (send_all(socket, line)) return true;
+            running_.store(false);
+            shutdown_socket(socket);
+            return false;
         });
     }
 
@@ -466,7 +495,13 @@ private:
             socket_t socket = socket_.load();
             if (socket == INVALID_SOCK) break;
             int n = recv(socket, tmp, sizeof(tmp), 0);
-            if (n <= 0) break;
+            if (n < 0) {
+#if !defined(_WIN32)
+                if (errno == EINTR) continue;
+#endif
+                break;
+            }
+            if (n == 0) break;
             if (!lines.append(tmp, (size_t)n, [this](const std::string &line) {
                     if (running_.load()) handle_line(line);
                 })) {
